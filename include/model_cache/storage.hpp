@@ -106,11 +106,12 @@ class Storage {
   std::string new_temp_path(const std::string& hint) const;
 
   // --- reading everything back ----------------------------------------------
-  /// Read all metadata. A file that cannot be understood is moved to quarantine/;
-  /// one that cannot be read, or that a newer version wrote, throws. Files stored
-  /// under a name an earlier version used get their present name.
+  /// Read all metadata. A file that cannot be understood is left out and listed in
+  /// set_aside; one that cannot be read, or that a newer version wrote, throws. Files
+  /// stored under a name an earlier version used get their present name.
   StoredState scan();
-  /// Clean up what an interrupted run left behind, check every object, and scan().
+  /// Clean up what an interrupted run left behind, scan(), check every object, and
+  /// move the files that cannot be understood to quarantine/.
   StoredState recover();
 
  private:

@@ -109,12 +109,13 @@ struct ArtifactRecord {
     for (const auto& g : generations) if (g.generation == gen) return &g;
     return nullptr;
   }
+  // Several generations may have the same content; the newest one speaks for it.
   GenerationRecord* find_generation(const Digest& d) {
-    for (auto& g : generations) if (g.content_digest == d) return &g;
+    for (auto g = generations.rbegin(); g != generations.rend(); ++g) if (g->content_digest == d) return &*g;
     return nullptr;
   }
   const GenerationRecord* find_generation(const Digest& d) const {
-    for (const auto& g : generations) if (g.content_digest == d) return &g;
+    for (auto g = generations.rbegin(); g != generations.rend(); ++g) if (g->content_digest == d) return &*g;
     return nullptr;
   }
 

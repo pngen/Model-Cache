@@ -220,6 +220,7 @@ class ModelCache {
   /// artifact that is VALID already is left alone.
   void validate(const ArtifactId& id, bool force = true);
   void quarantine(const ArtifactId& id, const std::string& reason);
+  /// Remove the artifact, or only the one content that the content pin of `id` names.
   void purge(const ArtifactId& id);
   void retire(const ArtifactId& id);
   /// Start a new generation with the content of the present one, or of the one the

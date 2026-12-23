@@ -78,6 +78,14 @@ TEST(cli_a_key_with_a_digest_names_one_content) {
   CHECK_EQ(cli(f.root() + "ingest --key n/a#" + one + " --file " + f.file("3", "three")).code, 1);
 }
 
+TEST(cli_keys_without_a_namespace_mean_the_same_everywhere) {
+  Folder f;
+  CHECK_EQ(cli(f.root() + "ingest --key base --file " + f.file("1", "one")).code, 0);
+  CHECK_EQ(cli(f.root() + "ingest --key lora --dependencies base --file " + f.file("2", "two")).code, 0);
+  CHECK(has(cli(f.root() + "dependents --key base"), "default/lora"));
+  CHECK(has(cli(f.root() + "manifest-add --model m --revision r --artifacts base,lora --roles weights=base"), "validation=VALID"));
+}
+
 TEST(cli_names_in_any_language) {
   Folder f;
   const std::string name = "w\xc3\xb6rk-\xe4\xbf\x9d\xe5\xad\x98";

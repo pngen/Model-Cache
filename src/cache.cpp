@@ -138,10 +138,10 @@ struct State {
 
   void recompute_accounting() {
     logical_bytes = 0;
-    logical_count = 0;
+    logical_count = artifacts.size();   // also those without a current content
     for (const auto& kv : artifacts) {
       const auto* gen = kv.second.current();
-      if (gen) { logical_bytes += gen->size; ++logical_count; }
+      if (gen) logical_bytes += gen->size;
     }
     physical_bytes = 0;
     for (const auto& b : backings) if (b.second.present) physical_bytes += b.second.bytes;
@@ -228,9 +228,10 @@ struct ModelCache::Impl : State {
   }
 
   // Runs one change under the state lock. What it raised is emitted afterwards,
-  // whether it succeeded or not: evictions before a failed write did happen.
+  // whether it succeeded or not: evictions before a failed write did happen. With
+  // `later` the caller emits them.
   template <typename Fn>
-  void change(Fn&& fn) {
+  void change(Fn&& fn, std::vector<PendingEvent>* later = nullptr) {
     std::vector<PendingEvent> raised;
     std::exception_ptr error;
     {
@@ -239,7 +240,8 @@ struct ModelCache::Impl : State {
       try { fn(); } catch (...) { error = std::current_exception(); }
       raised = take_deferred();
     }
-    for (auto& ev : raised) events.emit(ev.first, std::move(ev.second));
+    if (later) *later = std::move(raised);
+    else for (auto& ev : raised) events.emit(ev.first, std::move(ev.second));
     if (error) std::rethrow_exception(error);
   }
 
@@ -379,8 +381,12 @@ struct ModelCache::Impl : State {
   // set of evictions makes room, nothing is given up at all.
   class Planner {
    public:
-    Planner(const Impl& im, std::string writing_key, std::set<std::string> keep)
-        : im_(im), writing_(std::move(writing_key)), keep_(std::move(keep)), phys_(im.physical_bytes), count_(im.logical_count) {
+    Planner(const Impl& im, std::string writing_key, const std::vector<std::string>& deps)
+        : im_(im), writing_(std::move(writing_key)), phys_(im.physical_bytes), count_(im.logical_count) {
+      for (const auto& d : deps) {
+        keep_.insert(detail::without_pin(d));
+        if (auto p = pin_of(d)) keep_contents_.insert({detail::without_pin(d), *p});
+      }
       for (const auto& b : im.backings) refs_[b.first] = b.second.refcount;
       for (const auto& kv : im.artifacts) if (evictable(kv.first)) queue_.insert({kv.second.updated_at, kv.first});
     }
@@ -393,7 +399,8 @@ struct ModelCache::Impl : State {
     // artifact being written loses its present content the same way.
     template <typename Done>
     void give_up_old_contents(const Digest& incoming, Done&& done) {
-      const auto pinned = im_.pinned_contents();
+      auto pinned = im_.pinned_contents();
+      pinned.insert(keep_contents_.begin(), keep_contents_.end());
       std::vector<std::tuple<std::uint64_t, std::string, std::uint64_t, Digest>> old;
       for (const auto& kv : im_.artifacts) {
         if (kv.second.pinned) continue;
@@ -420,9 +427,8 @@ struct ModelCache::Impl : State {
       while (!done() && !queue_.empty()) {
         const std::string key = queue_.begin()->second;
         queue_.erase(queue_.begin());
-        const ArtifactRecord& rec = im_.artifacts.at(key);
         for (const auto& d : contents(key)) release(d);
-        if (rec.current() && count_ > 0) --count_;
+        if (count_ > 0) --count_;
         planned_.insert(key);
         victims.push_back(key);
         for (const auto& dep : im_.graph.dependencies(key))
@@ -440,9 +446,8 @@ struct ModelCache::Impl : State {
         for (const auto& dep : im_.graph.dependencies(key)) needed = needed || planned_.count(dep) != 0;
         for (const auto& d : contents(key)) needed = needed || !referenced(d);
         if (needed) continue;
-        const bool counted = im_.artifacts.at(key).current() != nullptr;
-        if (counted) ++count_;
-        if (!done()) { if (counted) --count_; continue; }
+        ++count_;
+        if (!done()) { --count_; continue; }
         for (const auto& d : contents(key)) ++refs_[d];
         planned_.erase(key);
         victims.erase(victims.begin() + static_cast<std::ptrdiff_t>(i));
@@ -478,7 +483,8 @@ struct ModelCache::Impl : State {
 
     const Impl& im_;
     std::string writing_;
-    std::set<std::string> keep_;
+    std::set<std::string> keep_;   // what the new content depends on
+    std::set<std::pair<std::string, Digest>> keep_contents_;
     std::map<Digest, std::uint64_t> refs_;
     std::uint64_t phys_;
     std::uint64_t count_;
@@ -492,9 +498,8 @@ struct ModelCache::Impl : State {
   bool make_room(const Digest& d, std::uint64_t size, const std::string& lk, const std::vector<std::string>& deps,
                  std::set<std::uint64_t>& replaced) {
     const auto& lim = config.limits;
-    // The write adds a logical object only when lk has no current content yet.
-    auto wit = artifacts.find(lk);
-    const std::uint64_t extra_count = (wit != artifacts.end() && wit->second.current()) ? 0 : 1;
+    // The write adds an artifact only when lk is not there yet.
+    const std::uint64_t extra_count = artifacts.count(lk) ? 0 : 1;
     // Planning walks the whole cache: only done when the content does not fit as it is.
     {
       auto b = backings.find(d);
@@ -502,7 +507,7 @@ struct ModelCache::Impl : State {
       if (extra <= lim.max_total_bytes && physical_bytes <= lim.max_total_bytes - extra &&
           logical_count + extra_count <= lim.max_object_count) return true;
     }
-    Planner plan(*this, lk, {deps.begin(), deps.end()});
+    Planner plan(*this, lk, deps);
     auto fits_bytes = [&]() {
       auto b = backings.find(d);
       const bool there = b != backings.end() && b->second.present && plan.referenced(d);
@@ -617,7 +622,7 @@ struct ModelCache::Impl : State {
   }
 
   void ingest(const ArtifactId& id, const IngestSpec& spec, const std::uint8_t* data, std::size_t size,
-              IngestResult& res);
+              IngestResult& res, std::vector<PendingEvent>& raised);
   void commit(const std::string& lk, const ArtifactId& id, const IngestSpec& spec, const std::uint8_t* data,
               std::size_t size, IngestResult& res);
   LookupResult lookup_once(const LookupRequest& req, std::vector<PendingEvent>& raised);
@@ -677,7 +682,13 @@ IngestResult ModelCache::ingest(const ArtifactId& id, const IngestSpec& spec,
   if (size > im.config.limits.max_staging_bytes)
     fail(ErrorCode::capacity_exceeded, "artifact exceeds max_staging_bytes");
   im.events.emit(EventType::ARTIFACT_INGEST_STARTED, {{"key", res.artifact_key}, {"type", to_string(spec.type)}});
-  im.ingest(id, spec, data, size, res);
+  // The events go out when the ingest is over: a subscriber may close the cache,
+  // and close() waits for running ingests.
+  std::vector<PendingEvent> raised;
+  std::exception_ptr error;
+  try { im.ingest(id, spec, data, size, res, raised); } catch (...) { error = std::current_exception(); }
+  for (auto& ev : raised) im.events.emit(ev.first, std::move(ev.second));
+  if (error) std::rethrow_exception(error);
   if (!res.admitted) {
     count(im.stats.artifacts_rejected);
     im.events.emit(EventType::ARTIFACT_REJECTED, {{"key", res.artifact_key}, {"reason", res.rejection_reason}});
@@ -687,7 +698,7 @@ IngestResult ModelCache::ingest(const ArtifactId& id, const IngestSpec& spec,
 }
 
 void ModelCache::Impl::ingest(const ArtifactId& id, const IngestSpec& spec, const std::uint8_t* data,
-                              std::size_t size, IngestResult& res) {
+                              std::size_t size, IngestResult& res, std::vector<PendingEvent>& raised) {
   Operation operation(*this);
   bool wrote = false;
   // An object this call wrote and that nothing refers to is this call's to take
@@ -695,7 +706,9 @@ void ModelCache::Impl::ingest(const ArtifactId& id, const IngestSpec& spec, cons
   auto take_back = [&](bool quarantine) {
     if (!wrote) return;
     std::unique_lock<std::shared_mutex> lock(mu);
-    if (backings.count(res.digest)) return;
+    // One in quarantine shares nothing: its bytes do not come back this way.
+    const auto b = backings.find(res.digest);
+    if (b != backings.end() && b->second.present) return;
     std::lock_guard<std::mutex> cg(cas_mu);
     if (quarantine) storage.quarantine_object(res.digest, "external_validation_failed");
     else storage.remove_object(res.digest);
@@ -730,7 +743,7 @@ void ModelCache::Impl::ingest(const ArtifactId& id, const IngestSpec& spec, cons
       count(stats.validation_failures);
       return;
     }
-    change([&] { commit(node_key(id), id, spec, data, size, res); });
+    change([&] { commit(node_key(id), id, spec, data, size, res); }, &raised);
   } catch (...) {
     try { take_back(false); } catch (...) { /* gc() finds it */ }
     throw;
@@ -751,7 +764,7 @@ void ModelCache::Impl::commit(const std::string& lk, const ArtifactId& id, const
     return;
   }
   std::set<std::uint64_t> replaced;
-  if (!make_room(res.digest, size, lk, deps, replaced)) {
+  if (!make_room(res.digest, size, lk, spec.dependencies, replaced)) {
     res.rejection_reason = "capacity exceeded and non-evictable";
     return;
   }
@@ -1118,8 +1131,10 @@ void ModelCache::validate(const ArtifactId& id, bool force) {
     auto it = im.find_artifact(id);
     const auto* found = it->second.find_generation(number);
     if (!found || found->content_digest != digest) fail(ErrorCode::not_found, "generation not found");
-    // Bad news is checked again: the bytes may have been written anew meanwhile.
-    if (backed && state != ObjectState::intact) state = im.storage.check_object(digest);
+    // Bad news is checked again: the bytes may have been written anew meanwhile. So
+    // is good news about an object that has left the store since.
+    if (backed && (state != ObjectState::intact || !im.storage.object_exists(digest)))
+      state = im.storage.check_object(digest);
     if (state == ObjectState::unreadable) fail(ErrorCode::io_failure, "cannot read the content of " + it->first);
     if (state != ObjectState::intact) {
       const std::string key = it->first;
@@ -1165,8 +1180,20 @@ void ModelCache::quarantine(const ArtifactId& id, const std::string& reason) {
 void ModelCache::purge(const ArtifactId& id) {
   auto& im = *impl_;
   im.change([&] {
-    const std::string lk = im.find_artifact(id)->first;
-    im.drop_record(lk);
+    const auto it = im.find_artifact(id);
+    const std::string lk = it->first;
+    std::vector<std::uint64_t> named;   // the generations with the content asked for
+    if (id.content_pin) {
+      (void)Impl::require_generation(it->second, id);
+      for (const auto& g : it->second.generations) if (g.content_digest == *id.content_pin) named.push_back(g.generation);
+    }
+    if (named.empty() || named.size() == it->second.generations.size()) {
+      im.drop_record(lk);
+    } else {
+      for (const auto number : named) im.drop_generation(lk, number);
+      im.check_manifests(lk);
+      im.tell_dependents(lk, "removed");
+    }
     im.raise(EventType::ARTIFACT_RETIRED, {{"key", lk}});
   });
 }
@@ -1212,6 +1239,8 @@ void ModelCache::supersede(const ArtifactId& id, const std::string& suffix) {
       detail::check_artifact_name("supersede target name", id.name + suffix);
       const std::string lk2 = logical_key(id.ns.str(), id.name + suffix);
       if (im.artifacts.count(lk2)) fail(ErrorCode::already_exists, "supersede target already exists");
+      if (im.logical_count >= im.config.limits.max_object_count)
+        fail(ErrorCode::capacity_exceeded, "artifact count bound reached");
       const auto deps = graph_keys(it->second.dependencies);
       for (const auto& d : deps)
         if (d == lk2 || im.graph.ancestors(d).count(lk2)) fail(ErrorCode::dependency_cycle, "the new name closes a dependency cycle");
@@ -1480,7 +1509,7 @@ std::vector<EvictionRecord> ModelCache::evict(std::optional<std::uint64_t> max_b
       planner.give_up_artifacts([&] {
         for (; seen < planner.victims.size(); ++seen)
           if (const auto* gen = im.artifacts.at(planner.victims[seen]).current()) gone += gen->size;
-        return max_bytes && !planner.victims.empty() && gone >= *max_bytes;
+        return max_bytes && gone >= *max_bytes;
       });
       plan = std::move(planner.victims);
     }

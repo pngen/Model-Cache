@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -24,6 +25,9 @@ namespace {
 
 ArtifactId art(const std::string& name) { return ArtifactId(ArtifactNamespace("n"), name); }
 IngestSpec shard() { return spec(ArtifactType::MODEL_SHARD, "shard", "1"); }
+ArtifactId content_of(const std::string& name, const std::string& content) {
+  return ArtifactId(ArtifactNamespace("n"), name, sha256(content));
+}
 IngestSpec shard_with(std::vector<std::string> deps) { auto s = shard(); s.dependencies = std::move(deps); return s; }
 
 LookupResult find(ModelCache& c, const ArtifactId& id) {
@@ -124,6 +128,28 @@ TEST(an_unreadable_record_does_not_close_the_cache) {
   CHECK(!cache.exists(art("first")));
   CHECK(find(cache, art("second")).valid);
   // Neither the file nor the content it stood for is thrown away.
+  CHECK_EQ(files_under(fs::path(root) / "quarantine", "").size(), 3u);
+}
+
+TEST(an_open_that_stops_half_way_keeps_the_content_of_an_unreadable_record) {
+  TempDir td;
+  const std::string root = td.join("root");
+  Config cfg;
+  cfg.limits.max_metadata_bytes = 64 * 1024;
+  {
+    ModelCache cache(root, cfg);
+    CHECK(ingest_bytes(cache, art("first"), shard(), "one").admitted);
+    CHECK(ingest_bytes(cache, art("second"), shard(), "two").admitted);
+  }
+  const fs::path first = record_file(root, "first.mc");
+  const fs::path big = first.parent_path() / "zz.mc";
+  write_text(first, "this is no record");
+  write_text(big, std::string(100 * 1024, 'x'));
+  CHECK(throws([&] { ModelCache(root, cfg).list(); }));
+  fs::remove(big);
+  ModelCache cache(root, cfg);
+  CHECK(find(cache, art("second")).valid);
+  // The record, the object it stood for and the note on that.
   CHECK_EQ(files_under(fs::path(root) / "quarantine", "").size(), 3u);
 }
 
@@ -455,6 +481,21 @@ TEST(a_validator_that_throws_leaves_nothing_behind) {
   CHECK_EQ(cache.gc(), 0u);
 }
 
+TEST(a_refused_ingest_does_not_bring_quarantined_bytes_back) {
+  TempDir td;
+  const std::string root = td.join("root");
+  ModelCache cache(root);
+  CHECK(ingest_bytes(cache, art("a"), shard(), "one").admitted);
+  cache.quarantine(art("a"), "test");
+  auto s = shard();
+  s.validation_mode = ValidationMode::External;
+  s.external_validator = [](const Digest&, std::uint64_t) { return false; };
+  CHECK(!ingest_bytes(cache, art("b"), s, "one").admitted);
+  CHECK(files_under(fs::path(root) / "objects", "").empty());
+  cache.validate(art("a"));
+  CHECK(!find(cache, art("a")).valid);
+}
+
 TEST(the_same_content_again_updates_the_description) {
   TempDir td;
   ModelCache cache(td.join("root"));
@@ -619,6 +660,63 @@ TEST(an_earlier_content_can_be_made_current_again) {
   CHECK_EQ(stored_text(r), std::string("old"));
 }
 
+TEST(a_content_pin_names_the_newest_generation_with_that_content) {
+  TempDir td;
+  ModelCache cache(td.join("root"));
+  CHECK(ingest_bytes(cache, art("a"), shard(), "old").admitted);
+  CHECK(ingest_bytes(cache, art("a"), shard(), "new").admitted);
+  cache.supersede(content_of("a", "old"), "");
+  cache.retire(content_of("a", "old"));
+  CHECK(find(cache, art("a")).validation == ValidationState::RETIRED);   // it is the current one
+  CHECK(find(cache, content_of("a", "old")).validation == ValidationState::RETIRED);
+  // Delivered again after other content, it is good again under its own key too.
+  CHECK(ingest_bytes(cache, art("a"), shard(), "newer").admitted);
+  CHECK(ingest_bytes(cache, art("a"), shard(), "old").admitted);
+  CHECK(find(cache, art("a")).valid);
+  CHECK(find(cache, content_of("a", "old")).valid);
+}
+
+TEST(purging_one_content_keeps_the_others) {
+  TempDir td;
+  const std::string root = td.join("root");
+  {
+    ModelCache cache(root);
+    CHECK(ingest_bytes(cache, art("a"), shard(), "old").admitted);
+    CHECK(ingest_bytes(cache, art("a"), shard(), "newer").admitted);
+    Manifest m;
+    m.model = ModelIdentity("m"); m.revision = ModelRevision("r");
+    m.artifacts = {content_of("a", "old").canonical()};
+    cache.manifest_add(m);
+    CHECK(throws([&] { cache.purge(content_of("a", "never stored")); }));
+    CHECK_EQ(cache.generations(art("a")), 2u);
+    cache.purge(content_of("a", "old"));
+    CHECK(!cache.exists(content_of("a", "old")));
+    CHECK(cache.manifest_get(m.model, m.revision)->validation == ValidationState::INVALID);
+    CHECK_EQ(cache.snapshot().total_physical_bytes, 5u);
+  }
+  ModelCache cache(root);
+  CHECK_EQ(cache.generations(art("a")), 1u);
+  CHECK_EQ(stored_text(find(cache, art("a"))), std::string("newer"));
+  cache.purge(content_of("a", "newer"));
+  CHECK(cache.list().empty());
+}
+
+TEST(a_validation_does_not_undo_a_quarantine_made_meanwhile) {
+  TempDir td;
+  ModelCache cache(td.join("root"));
+  const std::string content(24 * 1024 * 1024, 'x');
+  for (int round = 0; round < 5; ++round) {
+    CHECK(ingest_bytes(cache, art("a"), shard(), content).admitted);
+    std::atomic<bool> started{false};
+    std::thread checker([&] { started = true; (void)throws([&] { cache.validate(art("a")); }); });
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));   // it is hashing now
+    cache.quarantine(art("a"), "suspicious");
+    checker.join();
+    CHECK(!find(cache, art("a")).valid);
+  }
+}
+
 #ifdef _WIN32
 TEST(a_quarantine_that_cannot_be_stored_still_holds) {
   TempDir td;
@@ -731,6 +829,45 @@ TEST(room_is_not_made_by_removing_a_dependency) {
   CHECK(cache.exists(art("base")));
 }
 
+TEST(room_is_not_made_by_removing_the_content_a_dependency_names) {
+  TempDir td;
+  Config cfg;
+  cfg.limits.max_total_bytes = 1000;
+  ModelCache cache(td.join("root"), cfg);
+  const std::string old(300, '1');
+  CHECK(ingest_bytes(cache, art("base"), shard(), old).admitted);
+  CHECK(ingest_bytes(cache, art("base"), shard(), std::string(300, '2')).admitted);
+  const std::string key = content_of("base", old).canonical();
+  CHECK(!ingest_bytes(cache, art("adapter"), shard_with({key}), std::string(500, '3')).admitted);
+  CHECK(cache.exists(content_of("base", old)));
+  // One that depends on the artifact and not on that content may take its place.
+  CHECK(ingest_bytes(cache, art("adapter"), shard_with({"n/base"}), std::string(500, '3')).admitted);
+}
+
+TEST(the_artifact_bound_holds_for_supersede) {
+  TempDir td;
+  Config cfg;
+  cfg.limits.max_object_count = 2;
+  ModelCache cache(td.join("root"), cfg);
+  CHECK(ingest_bytes(cache, art("a"), shard(), "one").admitted);
+  cache.supersede(art("a"), "2");
+  CHECK(throws([&] { cache.supersede(art("a2"), "3"); }));
+  CHECK_EQ(cache.snapshot().logical_artifact_count, 2u);
+  CHECK(find(cache, art("a2")).valid);
+  // An ingest makes room, with the artifact that was superseded.
+  CHECK(ingest_bytes(cache, art("b"), shard(), "two").admitted);
+  CHECK_EQ(cache.snapshot().logical_artifact_count, 2u);
+  CHECK(!cache.exists(art("a")));
+}
+
+TEST(evicting_no_bytes_evicts_nothing) {
+  TempDir td;
+  ModelCache cache(td.join("root"));
+  CHECK(ingest_bytes(cache, art("a"), shard(), "one").admitted);
+  CHECK(cache.evict(0).empty());
+  CHECK(cache.exists(art("a")));
+}
+
 TEST(an_eviction_that_frees_nothing_is_not_made) {
   TempDir td;
   Config cfg;
@@ -803,6 +940,24 @@ TEST(every_kind_of_event_and_count_happens) {
   cache.restore();
   CHECK_EQ(cache.stats().restores.load(), 1u);
   for (const auto& e : cache.events().recent(1000)) CHECK(e.timestamp != 0);
+}
+
+TEST(a_subscriber_may_close_the_cache) {
+  TempDir td;
+  ModelCache cache(td.join("root"));
+  std::future<void> closing;
+  bool closed = false;
+  Subscription sub = cache.events().subscribe([&](const Event& e) {
+    if (e.type != EventType::ARTIFACT_ADMITTED) return;
+    // From a thread of its own: a close() that waits for this very callback shows
+    // up as a failure and does not stop the test for ever.
+    closing = std::async(std::launch::async, [&] { cache.close(); });
+    closed = closing.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  });
+  CHECK(ingest_bytes(cache, art("a"), shard(), "one").admitted);
+  CHECK(closing.valid());
+  if (closing.valid()) closing.get();
+  CHECK(closed);
 }
 
 TEST(a_subscription_may_outlive_the_bus) {

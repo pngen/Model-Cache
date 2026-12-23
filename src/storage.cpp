@@ -393,12 +393,12 @@ bool Storage::give_present_name(const std::string& path, const std::string& want
 
 StoredState Storage::scan() {
   StoredState out;
-  // Reads one file; what makes no sense is set aside and the rest goes on.
+  // Reads one file; what makes no sense is noted and the rest goes on.
   auto take = [&](const std::string& path, auto&& read) {
     try { read(); }
     catch (const Error& e) {
       if (!not_understood(e.code())) throw;
-      out.set_aside.push_back(set_aside(path));
+      out.set_aside.push_back(path);
     }
   };
   const std::string base = join({"meta", "artifacts"});
@@ -409,7 +409,7 @@ StoredState Storage::scan() {
       take(path, [&] {
         ArtifactRecord rec = read_record(path);
         if (give_present_name(path, record_file(rec.ns, rec.name))) out.records.push_back(std::move(rec));
-        else out.set_aside.push_back(set_aside(path));
+        else out.set_aside.push_back(path);
       });
     });
     std::error_code ignored;   // empty once its records moved to the present name
@@ -419,14 +419,14 @@ StoredState Storage::scan() {
     take(path, [&] {
       Manifest m = read_manifest(path);
       if (give_present_name(path, manifest_file(m.model.str(), m.revision.str()))) out.manifests.push_back(std::move(m));
-      else out.set_aside.push_back(set_aside(path));
+      else out.set_aside.push_back(path);
     });
   });
   each_file(join({"meta", "aliases"}), ".alias", [&](const std::string& path, const std::string&) {
     take(path, [&] {
       auto [alias, target] = read_alias(path);
       if (give_present_name(path, alias_file(alias))) out.aliases[alias] = target;
-      else out.set_aside.push_back(set_aside(path));
+      else out.set_aside.push_back(path);
     });
   });
   return out;
@@ -453,7 +453,7 @@ StoredState Storage::recover() {
       if (g.backing_key) referenced.insert(g.content_digest);
 
   // 3. Check the objects: corrupt ones go to quarantine and orphans are deleted. When
-  // a metadata file was set aside, an orphan may belong to it and is kept as well.
+  // a metadata file makes no sense, an orphan may belong to it and is kept as well.
   std::vector<Digest> objects;
   list_object_digests(objects);
   for (const auto& d : objects) {
@@ -470,6 +470,10 @@ StoredState Storage::recover() {
       out.unreadable.insert(d);
     }
   }
+
+  // 4. Set those files aside, last: when anything above is interrupted, the next
+  // recovery finds them again and does not take their objects for plain orphans.
+  for (auto& path : out.set_aside) path = set_aside(path);
   return out;
 }
 

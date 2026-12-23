@@ -131,6 +131,13 @@ std::map<std::string, std::string> pairs(const std::string& name, const std::str
   return out;
 }
 
+/// The keys an option lists, in the full form the cache knows them by.
+std::vector<std::string> key_list(const std::string& text) {
+  std::vector<std::string> out;
+  for (const auto& k : split(text)) out.push_back(parse_key(k).canonical());
+  return out;
+}
+
 mc::ArtifactType type_of(const std::string& text) {
   try { return mc::parse_artifact_type(text); }
   catch (const mc::Error& e) { throw UsageError(e.what()); }
@@ -209,7 +216,7 @@ int ingest(Call& c) {
   s.role = mc::ArtifactRole("weights");
   s.version = mc::ArtifactVersion("1");
   attributes(c, s);
-  s.dependencies = split(c.get("--dependencies", ""));
+  s.dependencies = key_list(c.get("--dependencies", ""));
   s.source_uri = c.get("--source");
   if (auto d = c.get("--digest")) s.expected_digest = mc::Digest::from_hex(*d);
   const auto r = c.cache().ingest_file(key_of(c), s, *c.get("--file"));
@@ -260,8 +267,9 @@ int manifest_add(Call& c) {
   mc::Manifest m;
   m.model = mc::ModelIdentity(*c.get("--model"));
   m.revision = mc::ModelRevision(*c.get("--revision"));
-  m.artifacts = split(*c.get("--artifacts"));
   m.roles = pairs("--roles", c.get("--roles", ""));
+  for (auto& role : m.roles) role.second = parse_key(role.second).canonical();
+  m.artifacts = key_list(*c.get("--artifacts"));
   c.cache().manifest_add(m);
   const std::string state = mc::to_string(c.cache().manifest_get(m.model, m.revision)->validation);
   if (c.json) print("{\"manifest\":" + quote(std::string_view(m.canonical_key())) + ",\"validation\":" + quote(std::string_view(state)) + "}");
