@@ -13,7 +13,8 @@ TEST(snapshot_fields) {
   CHECK_EQ(s.physical_backing_count, 1u);     // dedup
   CHECK_EQ(s.valid_count, 2u);
   CHECK_EQ(s.alias_count, 1u);
-  CHECK_EQ(s.cache_generation >= 0u, true);
+  cache.save();
+  CHECK(cache.snapshot().cache_generation > s.cache_generation);
   CHECK_EQ(s.total_logical_bytes, 2u * 8u);   // "snapshot" is 8 bytes
   CHECK_EQ(s.total_physical_bytes, 8u);
 }
@@ -41,7 +42,9 @@ TEST(admission_event_and_stats) {
   const ArtifactId id(ArtifactNamespace("n"), "ev");
   ingest_bytes(cache, id, spec(ArtifactType::MODEL_WEIGHTS, "weights", "1"), "event");
   CHECK(cache.stats().artifacts_admitted.load() >= 1u);
-  CHECK_EQ(cache.snapshot().evicted >= 0u, true);
+  CHECK_EQ(cache.snapshot().evicted, 0u);
+  CHECK_EQ(cache.evict().size(), 1u);
+  CHECK_EQ(cache.snapshot().evicted, 1u);
 }
 
 TEST(subscription_bound_counts_live_subscriptions) {

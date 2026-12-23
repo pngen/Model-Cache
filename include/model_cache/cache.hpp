@@ -8,7 +8,11 @@
 // execute model loading, inference, compilation, network fetching, or serving.
 //
 // The facade is genuinely thread-safe and never invokes external callbacks while
-// holding an internal lock.
+// holding an internal lock. One ModelCache at a time works on a root directory;
+// opening a root that another one holds waits a few seconds and then fails with
+// ErrorCode::concurrent_modification.
+//
+// Strings, paths included, are UTF-8.
 
 #include "model_cache/compatibility.hpp"
 #include "model_cache/config.hpp"
@@ -30,6 +34,10 @@ namespace model_cache {
 
 using StreamReadFn = std::function<std::size_t(std::uint8_t* buf, std::size_t max)>;
 
+/// Digest, size and content pin given with an ingest are checked in every mode.
+///   Validate  the content is VALID once they match
+///   Trust     the same, stating that the caller vouches for the content
+///   External  external_validator decides as well; without one the ingest is refused
 enum class ValidationMode { Validate, Trust, External };
 
 struct IngestSpec {
@@ -66,6 +74,9 @@ struct IngestResult {
   std::uint64_t bytes_deduplicated = 0;
 };
 
+/// With an id the lookup is for that artifact, and the other attributes must match
+/// it. Without one, every artifact that matches is a candidate: pinned ones are
+/// preferred, then the one updated last.
 struct LookupRequest {
   std::optional<ArtifactId> id;
   std::optional<ArtifactType> type;
@@ -77,8 +88,8 @@ struct LookupRequest {
   CompatibilityKey compatibility;
   std::optional<ModelIdentity> model;
   std::optional<ModelRevision> revision;
-  bool require_valid = true;
-  bool resolve_content = true;
+  bool require_valid = true;    // of candidates; a lookup by id reports the state it finds
+  bool resolve_content = true;  // fill backing_location
 };
 
 struct LookupResult {
@@ -91,11 +102,11 @@ struct LookupResult {
   std::optional<Digest> content_digest;
   std::optional<std::string> backing_location;
   std::vector<std::string> dependencies;
-  std::optional<std::string> provenance;
-  std::vector<std::string> variants;
-  std::vector<std::pair<std::string, std::string>> rejected;
+  std::optional<std::string> provenance;   // "key=value;key=value"
+  std::vector<std::string> variants;       // the other candidates that matched
+  std::vector<std::pair<std::string, std::string>> rejected;  // of the wanted type and role, with the reason
   std::string compatibility_reasoning;
-  std::uint64_t hit_count = 0;
+  std::uint64_t hit_count = 0;             // hits of this artifact since the cache was opened
 };
 
 struct ReuseRequest {
@@ -107,7 +118,7 @@ struct ReuseRequest {
   CompatibilityKey compatibility;
   std::optional<ModelIdentity> model;
   std::optional<ModelRevision> revision;
-  bool allow_valid_only = true;
+  bool allow_valid_only = true;  // false: content not checked yet may be reused too
   std::optional<std::string> logical_key;
 };
 
@@ -175,6 +186,7 @@ struct EvictionRecord {
 
 class ModelCache {
  public:
+  /// Opens the cache in `root`, creating it if needed, and recovers it.
   explicit ModelCache(std::string root, Config config = Config{});
   ~ModelCache();
   ModelCache(const ModelCache&) = delete;
@@ -195,6 +207,7 @@ class ModelCache {
   std::optional<ArtifactRecord> record(const ArtifactId& id) const;
 
   std::vector<std::string> list(const std::optional<ArtifactType>& type = std::nullopt) const;
+  /// Valid artifacts of the same namespace, type, role and model.
   std::vector<std::string> variants(const ArtifactId& id) const;
 
   void manifest_add(const Manifest& m);
@@ -203,14 +216,22 @@ class ModelCache {
   std::vector<std::string> manifest_list() const;
   void manifest_invalidate(const ModelIdentity& model, const ModelRevision& revision);
 
+  /// Check the stored bytes and set the state they deserve. Without `force`, an
+  /// artifact that is VALID already is left alone.
   void validate(const ArtifactId& id, bool force = true);
   void quarantine(const ArtifactId& id, const std::string& reason);
   void purge(const ArtifactId& id);
   void retire(const ArtifactId& id);
+  /// Start a new generation with the content of the present one, or of the one the
+  /// content pin of `id` names: that is how to go back to an earlier content. With a
+  /// suffix the new generation belongs to a new artifact, "<name><suffix>".
   void supersede(const ArtifactId& id, const std::string& new_name_suffix);
   std::uint64_t generations(const ArtifactId& id) const;
 
+  /// An alias is a name for an identity. The target need not exist yet.
   void alias_set(const std::string& alias, const ArtifactId& target);
+  /// False when there is no such alias.
+  bool alias_remove(const std::string& alias);
   std::optional<std::string> alias_get(const std::string& alias) const;
   std::vector<std::string> alias_list() const;
 
@@ -229,20 +250,23 @@ class ModelCache {
   Stats& stats() noexcept;
   EventBus& events() noexcept;
 
+  /// Remove stored objects nothing refers to; the number removed.
   std::size_t gc();
+  /// Evict artifacts, least recently updated first, until artifacts of max_bytes in
+  /// all are gone, or all that may go when it is not given. Pinned artifacts and
+  /// those a remaining artifact depends on stay.
   std::vector<EvictionRecord> evict(std::optional<std::uint64_t> max_bytes = std::nullopt);
+  /// The number of stored objects that are corrupt, and of referenced ones that are missing.
   std::size_t verify() const;
   void save();
+  /// Read the state back from disk. When that fails the present state stays.
   void restore();
+  /// Wait for running ingests and give the root back. Every operation on the
+  /// content of the cache fails afterwards.
   void close();
 
  private:
   struct Impl;
-  bool ensure_capacity(Impl& im, const Digest& d, std::uint64_t size, const std::string& write_lk);
-  void drop_record(Impl& im, const std::string& lk);
-  const ArtifactRecord* lookup_record(const Impl& im, const ArtifactId& id) const;
-  void release_backing(Impl& im, const ArtifactRecord& rec);
-  bool key_exists(const std::string& key) const;
   std::unique_ptr<Impl> impl_;
 };
 

@@ -22,7 +22,10 @@ if(MSVC)
   # Multi-config VS generator: set the runtime library per config (/MD Release,
   # /MDd Debug). Optimization (/O2, /Od) and runtime checks (/RTC1) follow the
   # default MSVC per-config flags, so no manual /O2 + /RTC1 conflict occurs.
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+  # A project that includes this one may have chosen the runtime already.
+  if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+  endif()
   add_compile_definitions($<$<CONFIG:Debug>:_ITERATOR_DEBUG_LEVEL=2>)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
@@ -39,6 +42,8 @@ elseif(MODEL_CACHE_SANITIZERS)
 endif()
 
 include(GNUInstallDirs)
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
 
 add_library(model_cache STATIC
   src/error.cpp
@@ -63,12 +68,17 @@ target_include_directories(model_cache
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(model_cache PUBLIC cxx_std_20)
+target_link_libraries(model_cache PUBLIC Threads::Threads)
 
 if(MODEL_CACHE_BUILD_CLI)
   add_executable(model-cache cli/main.cpp)
   target_link_libraries(model-cache PRIVATE ModelCache::model_cache)
   set_target_properties(model-cache PROPERTIES OUTPUT_NAME "model-cache")
   target_compile_features(model-cache PRIVATE cxx_std_20)
+  if(MSVC)
+    # Arguments, and so file names, arrive as UTF-8 whatever the system code page is.
+    target_sources(model-cache PRIVATE cli/model-cache.manifest)
+  endif()
 endif()
 
 if(MODEL_CACHE_BUILD_TESTS)

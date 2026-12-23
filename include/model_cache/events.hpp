@@ -8,11 +8,10 @@
 
 #include "model_cache/types.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,33 +26,34 @@ struct Event {
 
 using EventCallback = std::function<void(const Event&)>;
 
-class EventBus;
-
-/// A subscription handle; destroying it unsubscribes.
+/// A subscription handle; destroying it unsubscribes. It may outlive the bus.
 class Subscription {
  public:
   Subscription() = default;
-  Subscription(std::uint32_t id, EventBus* bus) : id_(id), bus_(bus) {}
   ~Subscription();
   Subscription(const Subscription&) = delete;
   Subscription& operator=(const Subscription&) = delete;
-  Subscription(Subscription&& o) noexcept
-      : id_(o.id_), bus_(o.bus_) { o.bus_ = nullptr; o.id_ = 0; }
-  Subscription& operator=(Subscription&& o) noexcept {
-    if (this != &o) { unsubscribe(); id_ = o.id_; bus_ = o.bus_; o.bus_ = nullptr; o.id_ = 0; }
-    return *this;
-  }
+  Subscription(Subscription&& o) noexcept;
+  Subscription& operator=(Subscription&& o) noexcept;
+
+  /// No call to the callback starts after this returns, and none is running on
+  /// another thread. From inside the callback it returns at once.
   void unsubscribe();
   std::uint32_t id() const noexcept { return id_; }
 
  private:
+  friend class EventBus;
+  struct Entry;
   std::uint32_t id_ = 0;
-  EventBus* bus_ = nullptr;
+  std::shared_ptr<Entry> entry_;
 };
 
 class EventBus {
  public:
   EventBus(std::uint32_t max_subscriptions, std::uint32_t max_backlog);
+  ~EventBus();
+  EventBus(const EventBus&) = delete;
+  EventBus& operator=(const EventBus&) = delete;
 
   Subscription subscribe(EventCallback cb);
   void unsubscribe(std::uint32_t id);
@@ -61,25 +61,14 @@ class EventBus {
   /// Emit an event to all current subscribers. Never invoked with cache locks.
   void emit(EventType type, std::map<std::string, std::string> fields = {});
 
-  std::uint64_t sequence() const noexcept { return published_.load(); }
+  std::uint64_t sequence() const noexcept;
   std::size_t subscriber_count() const;
   std::vector<Event> recent(std::size_t max);
 
  private:
-  struct Entry {
-    std::uint32_t id = 0;
-    EventCallback cb;
-    bool active = true;
-  };
-
-  mutable std::mutex mu_;
-  std::vector<Entry> subs_;
-  std::uint32_t next_id_ = 1;
-  std::uint32_t max_subs_;
-  std::uint32_t max_backlog_;
-  std::vector<Event> backlog_;
-  std::uint64_t next_seq_ = 0;
-  std::atomic<std::uint64_t> published_;
+  struct Core;
+  std::shared_ptr<Core> core_;
+  friend class Subscription;
 };
 
 }  // namespace model_cache

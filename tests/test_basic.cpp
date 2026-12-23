@@ -19,7 +19,6 @@ IngestResult ingest_bytes(ModelCache& c, const ArtifactId& id, const IngestSpec&
                           const std::string& content) {
   return c.ingest(id, s, reinterpret_cast<const std::uint8_t*>(content.data()), content.size());
 }
-Digest digest_hex(const std::string& h) { return Digest::from_hex(h); }
 void expect_invalid_identity(const std::string& name) {
   bool threw = false;
   try {

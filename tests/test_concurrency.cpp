@@ -1,4 +1,5 @@
 #include "test_helpers.hpp"
+#include <mutex>
 #include <thread>
 #include <atomic>
 

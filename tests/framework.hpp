@@ -3,7 +3,9 @@
 // tests run to natural completion. A CHECK that fails records the failure and
 // continues, so one run exercises the maximum surface.
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -29,10 +31,24 @@ struct Registrar {
   Registrar(std::string name, std::function<void()> fn) { registry().push_back({std::move(name), std::move(fn)}); }
 };
 
-inline int run_all() {
-  std::printf("# run: %zu tests\n", registry().size());
+/// Runs every case, those named, or with "--except" all but those named.
+inline int run_all(const std::vector<std::string>& names = {}) {
+  const bool except = !names.empty() && names[0] == "--except";
+  std::vector<Test> chosen;
+  for (const auto& t : registry()) {
+    const bool named = std::find(names.begin(), names.end(), t.name) != names.end();
+    if (names.empty() || named != except) chosen.push_back(t);
+  }
+  for (std::size_t i = except ? 1 : 0; i < names.size(); ++i) {
+    if (std::none_of(registry().begin(), registry().end(), [&](const Test& t) { return t.name == names[i]; })) {
+      ++g_failures;
+      std::printf("no such test: %s\n", names[i].c_str());
+    }
+  }
+  std::printf("# run: %zu tests\n", chosen.size());
   int passed = 0;
-  for (auto& t : registry()) {
+  for (auto& t : chosen) {
+    const auto started = std::chrono::steady_clock::now();
     ++g_tests;
     std::printf("[TEST] %s\n", t.name.c_str());
     std::fflush(stdout);
@@ -47,6 +63,8 @@ inline int run_all() {
       std::printf("UNKNOWN EXCEPTION in %s\n", t.name.c_str());
     }
     if (g_failures.load() == before) ++passed;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    if (ms >= 200) std::printf("       %lld ms\n", static_cast<long long>(ms));
   }
   return passed;
 }

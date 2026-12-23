@@ -24,13 +24,11 @@ static IngestResult ib(ModelCache& c, const ArtifactId& id, const IngestSpec& s,
 }
 
 int main() {
-  const fs::path root = fs::temp_directory_path() / "mc_example";
-  fs::remove_all(root);
-  fs::remove_all(root / "capped");
+  const fs::path root = fs::temp_directory_path() / ("mc_example_" + std::to_string(platform::unique_tag()));
 
   // 1. persistent root; ingest weights
   {
-    ModelCache cache(root.string());
+    ModelCache cache(platform::from_path(root));
     const ArtifactId weights(ArtifactNamespace("org"), "llama-2-7b");
     OK(ib(cache, weights, ispec(ArtifactType::MODEL_WEIGHTS, "weights", "1"), "fake-weights-bytes").admitted);
 
@@ -107,12 +105,13 @@ int main() {
 
     // 12. deterministic eviction under a bounded capacity
     Config cfg; cfg.limits.max_total_bytes = 200;
-    ModelCache capped((root / "capped").string(), cfg);
+    ModelCache capped(platform::from_path(root / "capped"), cfg);
     const ArtifactId e1(ArtifactNamespace("n"), "fill1");
     const ArtifactId e2(ArtifactNamespace("n"), "fill2");
     ib(capped, e1, ispec(ArtifactType::MODEL_SHARD, "shard", "1"), std::string(120, 'a'));
     ib(capped, e2, ispec(ArtifactType::MODEL_SHARD, "shard", "1"), std::string(120, 'b'));
-    OK(capped.snapshot().total_physical_bytes <= 200u);
+    OK(capped.snapshot().total_physical_bytes == 120u);
+    OK(!capped.exists(e1) && capped.exists(e2));
 
     // 13. concurrent lookup/ingest
     {
@@ -132,7 +131,7 @@ int main() {
 
   // 14. persistent restart / recovery: reopen and confirm content exists
   {
-    ModelCache cache(root.string());
+    ModelCache cache(platform::from_path(root));
     const ArtifactId id(ArtifactNamespace("org"), "llama-2-7b");
     LookupRequest r; r.id = id;
     OK(cache.lookup(r).found);
@@ -140,10 +139,11 @@ int main() {
 
   // 15. corruption rejection: corrupt a backing object and re-verify/quarantine
   {
-    ModelCache cache(root.string());
+    ModelCache cache(platform::from_path(root));
     const ArtifactId id(ArtifactNamespace("org"), "llama-2-7b");
     LookupRequest r; r.id = id;
     auto path = cache.lookup(r).backing_location;
+    OK(path.has_value());
     if (path) {
       std::string junk(64, 'Y');
       platform::write_file_atomic(*path, junk.data(), junk.size());
@@ -154,6 +154,8 @@ int main() {
     }
   }
 
+  std::error_code ignored;
+  fs::remove_all(root, ignored);
   std::printf("example_core: %s\n", failures == 0 ? "ALL PASSED" : "FAILURES");
   return failures == 0 ? 0 : 1;
 }

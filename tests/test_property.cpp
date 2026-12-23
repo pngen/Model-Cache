@@ -33,9 +33,9 @@ TEST(property_randomized_ops) {
 
   auto check_invariants = [&](const char* when) {
     auto s = cache.snapshot();
-    // Valid invariants: non-negative accounting and bounded physical capacity.
-    CHECK_GE(s.physical_backing_count, 0u);
-    CHECK_GE(s.total_physical_bytes, 0u);
+    // Each content is stored once, and what sharing saves accounts for the rest.
+    CHECK_LE(s.physical_backing_count, p.pool.size());
+    CHECK_GE(s.total_physical_bytes + s.dedup_bytes_saved, s.total_logical_bytes);
     CHECK_LE(s.total_physical_bytes, cfg.limits.max_total_bytes);
     CHECK_LE(s.physical_backing_count, 1u + s.logical_artifact_count * 32u);
     for (auto& k : pinned) { if (alive.count(k)) CHECK(cache.exists(id_from_key(k))); }

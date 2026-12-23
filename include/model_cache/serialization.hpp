@@ -48,6 +48,35 @@ namespace detail {
 inline void put_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
   for (int i = 7; i >= 0; --i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xffu));
 }
+
+/// Bounded UTF-8 validator (rejects overlong forms, surrogates, >U+10FFFF).
+inline bool valid_utf8(const std::uint8_t* p, std::size_t n) {
+  std::size_t i = 0;
+  while (i < n) {
+    const std::uint8_t c = p[i];
+    if (c < 0x80) { ++i; continue; }
+    std::size_t extra = 0; std::uint32_t cp = 0;
+    if ((c & 0xe0u) == 0xc0u) { extra = 1; cp = c & 0x1fu; }
+    else if ((c & 0xf0u) == 0xe0u) { extra = 2; cp = c & 0x0fu; }
+    else if ((c & 0xf8u) == 0xf0u) { extra = 3; cp = c & 0x07u; }
+    else return false;
+    if (i + extra >= n) return false;
+    for (std::size_t k = 1; k <= extra; ++k) {
+      const std::uint8_t cc = p[i + k];
+      if ((cc & 0xc0u) != 0x80u) return false;
+      cp = (cp << 6) | (cc & 0x3fu);
+    }
+    if ((extra == 1 && cp < 0x80) ||
+        (extra == 2 && cp < 0x800) ||
+        (extra == 3 && cp < 0x10000) ||
+        cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
+    i += extra + 1;
+  }
+  return true;
+}
+inline bool valid_utf8(std::string_view s) {
+  return valid_utf8(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
+}
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -172,7 +201,7 @@ class Reader {
     const auto n = read_len();
     if (n > lim_.max_string_bytes) malformed("string exceeds max_string_bytes");
     if (static_cast<std::size_t>(end_ - p_) < n) malformed("truncated string");
-    if (!validate_utf8(p_, n)) malformed("invalid UTF-8 in string");
+    if (!detail::valid_utf8(p_, n)) malformed("invalid UTF-8 in string");
     std::string s(reinterpret_cast<const char*>(p_), n);
     p_ += n;
     return s;
@@ -249,32 +278,6 @@ class Reader {
     failed_ = true;
     reason_ = why;
     fail(ErrorCode::malformed_metadata, std::string("malformed canonical metadata: ") + why);
-  }
-  static bool validate_utf8(const std::uint8_t* p, std::size_t n) {
-    // Bounded UTF-8 validator (rejects overlong forms, surrogates, >U+10FFFF).
-    std::size_t i = 0;
-    while (i < n) {
-      const std::uint8_t c = p[i];
-      if (c < 0x80) { ++i; continue; }
-      std::size_t extra = 0; std::uint32_t cp = 0;
-      if ((c & 0xe0u) == 0xc0u) { extra = 1; cp = c & 0x1fu; }
-      else if ((c & 0xf0u) == 0xe0u) { extra = 2; cp = c & 0x0fu; }
-      else if ((c & 0xf8u) == 0xf0u) { extra = 3; cp = c & 0x07u; }
-      else return false;
-      if (i + extra >= n) return false;
-      for (std::size_t k = 1; k <= extra; ++k) {
-        const std::uint8_t cc = p[i + k];
-        if ((cc & 0xc0u) != 0x80u) return false;
-        cp = (cp << 6) | (cc & 0x3fu);
-      }
-      // Reject overlong, surrogate, and out-of-range.
-      if ((extra == 1 && cp < 0x80) ||
-          (extra == 2 && cp < 0x800) ||
-          (extra == 3 && cp < 0x10000) ||
-          cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return false;
-      i += extra + 1;
-    }
-    return true;
   }
 
   const std::uint8_t* p_;

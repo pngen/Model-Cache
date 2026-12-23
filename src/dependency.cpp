@@ -10,6 +10,7 @@ bool DependencyGraph::add_edge(const std::string& from, const std::string& to) {
   if (ancestors(to).count(from) != 0) return false;
   if (deps_[from].insert(to).second) {
     rdeps_[to].insert(from);
+    ++edges_;
     return true;
   }
   return false;
@@ -19,8 +20,12 @@ bool DependencyGraph::remove_edge(const std::string& from, const std::string& to
   auto it = deps_.find(from);
   if (it == deps_.end()) return false;
   if (it->second.erase(to) == 0) return false;
+  --edges_;
   auto rit = rdeps_.find(to);
-  if (rit != rdeps_.end()) rit->second.erase(from);
+  if (rit != rdeps_.end()) {
+    rit->second.erase(from);
+    if (rit->second.empty()) rdeps_.erase(rit);
+  }
   if (it->second.empty()) deps_.erase(it);
   return true;
 }

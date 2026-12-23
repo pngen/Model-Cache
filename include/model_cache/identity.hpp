@@ -29,6 +29,9 @@ inline void check_identity_string(std::string_view what, const std::string& v,
   if (v.find('\0') != std::string::npos) {
     fail(ErrorCode::invalid_identity, std::string(what) + " contains NUL");
   }
+  if (!canon::detail::valid_utf8(v)) {
+    fail(ErrorCode::invalid_identity, std::string(what) + " is not valid UTF-8");
+  }
   if (v == "." || v == "..") {
     fail(ErrorCode::invalid_identity, std::string(what) + " must not be '.' or '..'");
   }
@@ -43,19 +46,51 @@ inline void check_identity_string(std::string_view what, const std::string& v,
   }
 }
 
+/// "ns/name#<64 hex digits>" names one content of ns/name. True when a string ends
+/// like that.
+inline bool ends_with_pin(std::string_view s) {
+  if (s.size() < 65 || s[s.size() - 65] != '#') return false;
+  return s.substr(s.size() - 64).find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos;
+}
+
+/// What a key names, without the content pin it may end with.
+inline std::string without_pin(const std::string& key) {
+  return ends_with_pin(key) ? key.substr(0, key.size() - 65) : key;
+}
+
+/// An artifact name: an identity string that cannot be mistaken for a pinned key.
+inline void check_artifact_name(std::string_view what, const std::string& v) {
+  check_identity_string(what, v);
+  if (ends_with_pin(v))
+    fail(ErrorCode::invalid_identity, std::string(what) + " must not end like a content pin");
+}
+
+/// True for a name Windows keeps for a device ("con", "nul.txt", "com1").
+inline bool is_device_name(const std::string& s) {
+  std::string stem = s.substr(0, s.find('.'));
+  for (char& c : stem) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return true;
+  return stem.size() == 4 && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0) &&
+         stem[3] >= '0' && stem[3] <= '9';
+}
+
 /// Injective encoding of an arbitrary UTF-8 string into a safe, reversible
-/// filesystem path component. Any byte outside [A-Za-z0-9._-] becomes '_' + 2
-/// hex digits. Used only for on-disk layout, never for identity.
+/// filesystem path component. Any byte outside [a-z0-9.-] becomes '_' + 2 hex
+/// digits: capitals too, because many file systems do not tell them apart. So do
+/// the first letter of a device name and a dot at the end, which Windows would
+/// drop. Used only for on-disk layout, never for identity.
 inline std::string encode_for_path(const std::string& s) {
   static const char* h = "0123456789abcdef";
   std::string out;
   out.reserve(s.size());
   auto safe = [](char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-           c == '.' || c == '-';
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
   };
-  for (unsigned char c : s) {
-    if (safe(static_cast<char>(c))) out.push_back(static_cast<char>(c));
+  const bool device = is_device_name(s);
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    const bool special = (i == 0 && device) || (i + 1 == s.size() && c == '.');
+    if (!special && safe(static_cast<char>(c))) out.push_back(static_cast<char>(c));
     else {
       out.push_back('_');
       out.push_back(h[c >> 4]);
@@ -155,11 +190,11 @@ struct ArtifactId {
   ArtifactId() = default;
   ArtifactId(ArtifactNamespace ns_, std::string name_)
       : ns(std::move(ns_)), name(std::move(name_)) {
-    detail::check_identity_string("ArtifactId.name", name);
+    detail::check_artifact_name("ArtifactId.name", name);
   }
   ArtifactId(ArtifactNamespace ns_, std::string name_, Digest pin)
       : ns(std::move(ns_)), name(std::move(name_)), content_pin(pin) {
-    detail::check_identity_string("ArtifactId.name", name);
+    detail::check_artifact_name("ArtifactId.name", name);
   }
 
   bool operator==(const ArtifactId& o) const noexcept {
@@ -204,7 +239,7 @@ struct ArtifactId {
     }
     r.end_map();
     if (!has_ns || !has_name) fail(ErrorCode::malformed_metadata, "ArtifactId missing required fields");
-    detail::check_identity_string("ArtifactId.name", a.name);
+    detail::check_artifact_name("ArtifactId.name", a.name);
     return a;
   }
 };

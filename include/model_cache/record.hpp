@@ -161,8 +161,9 @@ struct ArtifactRecord {
       else if (k == "ns") { a.ns = r.read_string(); has_ns = true; }
       else if (k == "name") { a.name = r.read_string(); has_name = true; }
       else if (k == "type") { a.type = parse_artifact_type(r.read_string()); has_type = true; }
-      else if (k == "role") { a.role = ArtifactRole(r.read_string()); }
-      else if (k == "version") { a.version = ArtifactVersion(r.read_string()); }
+      // Role and version may be left out by the caller.
+      else if (k == "role") { auto v = r.read_string(); if (!v.empty()) a.role = ArtifactRole(std::move(v)); }
+      else if (k == "version") { auto v = r.read_string(); if (!v.empty()) a.version = ArtifactVersion(std::move(v)); }
       else if (k == "variant") { if (r.peek_tag() == canon::Tag::null) r.read_null(); else a.variant = ArtifactVariant(r.read_string()); }
       else if (k == "format") { if (r.peek_tag() == canon::Tag::null) r.read_null(); else a.format = ArtifactFormat(r.read_string()); }
       else if (k == "arch") { if (r.peek_tag() == canon::Tag::null) r.read_null(); else a.architecture = ArtifactArchitecture(r.read_string()); }
@@ -185,7 +186,7 @@ struct ArtifactRecord {
       }
       else if (k == "provenance") {
         auto m = r.begin_map();
-        for (std::size_t j = 0; j < m; ++j) a.provenance[r.read_key()] = r.read_string();
+        for (std::size_t j = 0; j < m; ++j) { auto key = r.read_key(); a.provenance[key] = r.read_string(); }
         r.end_map();
       }
       else fail(ErrorCode::malformed_metadata, "unexpected ArtifactRecord field: " + k);
@@ -212,7 +213,18 @@ struct Manifest {
   std::map<std::string, std::string> provenance;
   std::optional<std::string> source_uri;
 
-  std::string canonical_key() const { return "manifest:" + model.str() + "/" + revision.str(); }
+  /// "manifest:<model>/<revision>". A '/' (or '%') in the revision is written as
+  /// "%2F" ("%25"), so no two manifests have the same key.
+  static std::string key_of(const ModelIdentity& model, const ModelRevision& revision) {
+    std::string key = "manifest:" + model.str() + "/";
+    for (const char c : revision.str()) {
+      if (c == '/') key += "%2F";
+      else if (c == '%') key += "%25";
+      else key.push_back(c);
+    }
+    return key;
+  }
+  std::string canonical_key() const { return key_of(model, revision); }
 
   void to_canonical(canon::Writer& w) const {
     // Deterministic: sequences are written in their stored order; maps are
@@ -261,10 +273,10 @@ struct Manifest {
       else if (k == "ts") { m.created_at = r.read_uint64(); }
       else if (k == "validation") { m.validation = parse_validation_state(r.read_string()); }
       else if (k == "artifacts") { auto c = r.begin_seq(); for (std::size_t j=0;j<c;++j) m.artifacts.push_back(r.read_string()); r.end_seq(); }
-      else if (k == "roles") { auto c = r.begin_map(); for (std::size_t j=0;j<c;++j) m.roles[r.read_key()] = r.read_string(); r.end_map(); }
+      else if (k == "roles") { auto c = r.begin_map(); for (std::size_t j=0;j<c;++j) { auto key = r.read_key(); m.roles[key] = r.read_string(); } r.end_map(); }
       else if (k == "compat") { m.compatibility = CompatibilityKey::from_canonical(r); }
       else if (k == "deps") { auto c = r.begin_seq(); for (std::size_t j=0;j<c;++j) m.dependencies.push_back(r.read_string()); r.end_seq(); }
-      else if (k == "provenance") { auto c = r.begin_map(); for (std::size_t j=0;j<c;++j) m.provenance[r.read_key()] = r.read_string(); r.end_map(); }
+      else if (k == "provenance") { auto c = r.begin_map(); for (std::size_t j=0;j<c;++j) { auto key = r.read_key(); m.provenance[key] = r.read_string(); } r.end_map(); }
       else if (k == "source_uri") { if (r.peek_tag() == canon::Tag::null) r.read_null(); else m.source_uri = r.read_string(); }
       else fail(ErrorCode::malformed_metadata, "unexpected Manifest field: " + k);
     }

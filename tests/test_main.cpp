@@ -10,8 +10,8 @@ std::vector<testfw::Test>& testfw::registry() {
   return r;
 }
 
-int main() {
-  const int passed = testfw::run_all();
+int main(int argc, char** argv) {
+  const int passed = testfw::run_all(std::vector<std::string>(argv + 1, argv + argc));
   std::printf("=== Model Cache test suite ===\n");
   std::printf("tests: %d  passed: %d  failures: %d  checks: %d\n",
               testfw::g_tests.load(), passed, testfw::g_failures.load(), testfw::g_checks.load());
