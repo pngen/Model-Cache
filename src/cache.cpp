@@ -207,7 +207,11 @@ struct ModelCache::Impl : State {
   Impl(std::string root, Config cfg)
       : config(validated(std::move(cfg))),
         storage(std::move(root), config),
-        events(config.limits.max_subscriptions, config.limits.max_event_backlog) {}
+        events(config.limits.max_subscriptions, config.limits.max_event_backlog) {
+    // MinGW sets a shared_mutex up at its first use, and that must not be a use by two
+    // threads at once: one of them would go on without the lock.
+    std::lock_guard<std::shared_mutex> first_use(mu);
+  }
 
   void require_open() const {
     if (closed.load()) fail(ErrorCode::internal_error, "cache is closed");
